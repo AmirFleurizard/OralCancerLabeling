@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Oral Cancer Annotation Tool</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <style>
+    :root {
+      --gap: 12px;
+      --btn-pad: 10px 14px;
+      --max-content: 960px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+      line-height: 1.4;
+      color: #111;
+      background: #fafafa;
+    }
+
+    header, main {
+      margin-inline: auto;
+      padding: 16px;
+      max-width: var(--max-content);
+    }
+
+    header h1 {
+      font-size: clamp(18px, 3.5vw, 24px);
+      margin: 0 0 4px;
+    }
+    header .sub {
+      color: #555;
+      font-size: 14px;
+    }
+
+    /* Controls */
+    .bar {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: var(--gap);
+      margin: 16px 0;
+    }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--gap);
+      align-items: center;
+    }
+    .row > * { flex: 1 1 auto; min-width: 120px; }
+    input, select, button {
+      font-size: 16px;
+      padding: var(--btn-pad);
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      background: #fff;
+    }
+    button {
+      background: #0d6efd;
+      color: #fff;
+      border: none;
+    }
+    button.secondary { background: #6c757d; }
+    button.warn { background: #dc3545; }
+    button:active { transform: translateY(1px); }
+
+    /* Canvas area */
+    .stage-wrap {
+      position: relative;
+      width: 100%;
+      background: #fff;
+      border: 1px solid #e5e5e5;
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+    }
+    /* Keep the canvas responsive: CSS size adapts to screen, internal bitmap tracks natural size */
+    canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+      touch-action: none; /* prevents touch scrolling while drawing */
+    }
+
+    /* Overlay hint */
+    .hint {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      color: #666;
+      font-size: clamp(14px, 3.2vw, 16px);
+      background: repeating-linear-gradient(
+        45deg,
+        rgba(0,0,0,0.02),
+        rgba(0,0,0,0.02) 10px,
+        rgba(0,0,0,0.04) 10px,
+        rgba(0,0,0,0.04) 20px
+      );
+      pointer-events: none;
+    }
+
+    /* Compact tweaks on very small screens */
+    @media (max-width: 420px) {
+      .row > * { min-width: 100px; }
+      button { padding: 10px 12px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Oral Cancer Annotation Tool</h1>
+    <div class="sub">Draw a box, choose a stage, then “Save & Next”.</div>
+  </header>
+
+  <main>
+    <!-- Top controls -->
+    <div class="bar">
+      <div class="row">
+        <input id="annotator" placeholder="Annotator name (optional)" />
+        <button class="secondary" onclick="loadNextImage()">Load Next Image</button>
+      </div>
+
+      <div class="row">
+        <select id="stage">
+          <option value="normal">Normal</option>
+          <option value="benign">Benign</option>
+          <option value="malignant">Malignant</option>
+          <!-- Accepts any string in backend now; you can type custom labels if you add a free-text input -->
+        </select>
+
+        <button class="secondary" onclick="prevImage()">Previous</button>
+        <button onclick="saveAndNext()">Save & Next</button>
+        <button class="warn" onclick="clearBoxes()">Clear Boxes</button>
+      </div>
+    </div>
+
+    <!-- Canvas stage -->
+    <div class="stage-wrap">
+      <canvas id="canvas"></canvas>
+      <div id="hint" class="hint">Tap “Load Next Image” to begin</div>
+    </div>
+  </main>
+
+  <script>
+    const API_BASE = "https://oral-cancer-api-721180483157.us-central1.run.app"; // <- replace (no trailing slash)
+
+    // Canvas & drawing state
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const hint = document.getElementById('hint');
+
+    let img = new Image();
+    let currentImageId = null;
+    let imageHistory = [];      // for "Previous"
+    let boxes = [];             // [{stage,x1,y1,x2,y2}, ...]
+    let drawing = false;
+    let startX = 0, startY = 0;
+
+    // Helpers: map pointer coordinates -> canvas internal coordinates accurately
+    function getScaledCoords(evt) {
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = canvas.width / rect.width;
+      const scaleY = canvas.height / rect.height;
+      const clientX = evt.clientX ?? (evt.touches && evt.touches[0].clientX);
+      const clientY = evt.clientY ?? (evt.touches && evt.touches[0].clientY);
+      const x = (clientX - rect.left) * scaleX;
+      const y = (clientY - rect.top) * scaleY;
+      return { x, y };
+    }
+
+    function redraw() {
+      if (!img.complete || !canvas.width) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+      ctx.strokeStyle = 'red';
+      ctx.lineWidth = Math.max(2, Math.round(canvas.width / 600)); // scale line width a bit
+      boxes.forEach(b => {
+        ctx.strokeRect(b.x1, b.y1, b.x2 - b.x1, b.y2 - b.y1);
+      });
+    }
+
+    function clearBoxes() {
+      boxes = [];
+      redraw();
+    }
+
+    // Pointer events (covers mouse + touch)
+    canvas.addEventListener('pointerdown', (e) => {
+      if (!currentImageId) return;
+      canvas.setPointerCapture(e.pointerId);
+      const { x, y } = getScaledCoords(e);
+      startX = x; startY = y;
+      drawing = true;
+    });
+
+    canvas.addEventListener('pointermove', (e) => {
+      if (!drawing) return;
+      const { x, y } = getScaledCoords(e);
+      // temp preview
+      redraw();
+      ctx.strokeStyle = 'red';
+      ctx.lineWidth = Math.max(2, Math.round(canvas.width / 600));
+      ctx.strokeRect(startX, startY, x - startX, y - startY);
+    });
+
+    canvas.addEventListener('pointerup', (e) => {
+      if (!drawing) return;
+      drawing = false;
+      const { x, y } = getScaledCoords(e);
+      const x1 = Math.round(Math.min(startX, x));
+      const y1 = Math.round(Math.min(startY, y));
+      const x2 = Math.round(Math.max(startX, x));
+      const y2 = Math.round(Math.max(startY, y));
+      const stage = document.getElementById('stage').value || 'normal';
+      // ignore tiny accidental taps
+      if (x2 - x1 >= 3 && y2 - y1 >= 3) {
+        boxes.push({ stage, x1, y1, x2, y2 });
+      }
+      redraw();
+    });
+
+    // API helpers
+    async function loadNextImage() {
+      const user = (document.getElementById('annotator').value || 'anon').trim();
+      const res = await fetch(`${API_BASE}/next_image/?user=${encodeURIComponent(user)}`);
+      const data = await res.json();
+      if (!data.image_url || !data.image_id) {
+        alert(data.message || "No unannotated images available");
+        return;
+      }
+      currentImageId = data.image_id;
+      boxes = [];
+      imageHistory.push({ id: currentImageId, url: data.image_url });
+
+      img.onload = () => {
+        // Set the canvas internal size to the image's natural size (keeps coords correct)
+        canvas.width = img.naturalWidth || img.width;
+        canvas.height = img.naturalHeight || img.height;
+        hint.style.display = 'none';
+        redraw();
+      };
+      img.src = data.image_url;
+    }
+
+    async function saveAndNext() {
+      if (!currentImageId) { alert("No image loaded"); return; }
+
+      const who = (document.getElementById('annotator').value || 'unknown').trim() || 'unknown';
+
+      // Save each box
+      for (const b of boxes) {
+        const fd = new FormData();
+        fd.append('image_id', String(currentImageId));
+        fd.append('stage', b.stage);
+        fd.append('x1', String(b.x1));
+        fd.append('y1', String(b.y1));
+        fd.append('x2', String(b.x2));
+        fd.append('y2', String(b.y2));
+        fd.append('annotated_by', who);
+        const resp = await fetch(`${API_BASE}/upload_annotation/`, { method: 'POST', body: fd });
+        if (!resp.ok) {
+          const msg = await resp.text();
+          alert(`Save failed: ${resp.status} ${msg}`);
+          return;
+        }
+      }
+
+      // After saving, fetch the next one
+      await loadNextImage();
+    }
+
+    function prevImage() {
+      if (imageHistory.length <= 1) {
+        alert("No previous image");
+        return;
+      }
+      // Remove current, then use previous
+      imageHistory.pop();
+      const prev = imageHistory[imageHistory.length - 1];
+      currentImageId = prev.id;
+      boxes = [];
+
+      img.onload = () => {
+        canvas.width = img.naturalWidth || img.width;
+        canvas.height = img.naturalHeight || img.height;
+        redraw();
+      };
+      img.src = prev.url;
+    }
+    // Optional: load first image automatically on page load
+    // loadNextImage();
+  </script>
+</body>
+</html>
